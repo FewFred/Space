@@ -1,0 +1,15 @@
+[package]
+name = "space-analyzer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gpui-kit = "1"
+rfd = "0.18"
+jwalk = "0.9"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3

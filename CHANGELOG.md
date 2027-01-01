@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- Correctifs de l'audit ponytail : doublons vérifiés octet par octet hors
+  thread UI, corbeille synchronisée avec l'arbre, confirmation de doublons
+  réinitialisée au changement d'onglet, `Vides` sans faux positifs,
+  raccourcis ignorés dans les champs de saisie, vérification de mise à jour
+  asynchrone.
+- Cache des lignes et du récapitulatif par type, menu contextuel sur les
+  lignes de liste, treemap colorée par type de fichier.
+- Code découpé en modules (`model`, `scanner`, `treemap`, `analysis`,
+  `persistence`, `ui`). 17 tests.
+- Workflow de release : validation du tag `vX.Y.Z` contre `Cargo.toml`.
+
 ## 0.3.1
 
 - Correctif : les boîtes de dialogue (Parcourir, Exporter, Comparaison) tournent sur un thread dédié, plus de blocage du thread UI.

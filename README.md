@@ -1,47 +1,32 @@
 # Analyseur d'espace disque
 
-Analyseur d'espace disque en Rust et GPUI.
+Outil Windows pour visualiser l'occupation du disque : scan d'un dossier,
+treemap cliquable et liste détaillée. Interface GPUI (`gpui-kit`).
 
-## Fonctionnement
+## Utilisation
 
-1. Choisir un dossier (champ de saisie ou bouton « Parcourir… »).
-2. Lancer le scan. Le parcours se fait hors du thread UI, avec annulation possible.
-3. Explorer le résultat :
-   - Liste des enfants du dossier courant, triés par taille décroissante.
-   - Treemap proportionnel aux tailles.
-   - Fil d'Ariane pour remonter dans l'arborescence.
-4. Clic gauche sur une cellule ou une ligne : entrer dans le dossier.
-5. Clic droit sur une cellule : ouvrir le dossier dans l'Explorateur Windows.
+1. Choisir un dossier (`Parcourir…` ou saisie directe) puis `Scanner`.
+2. Cliquer un dossier dans la liste ou une cellule de la treemap pour
+   naviguer. `Échap` remonte d'un niveau.
+3. Onglets : `Enfants`, `Top 50` (plus gros fichiers), `Vides` (dossiers
+   vraiment vides), `Anciens` (fichiers de plus de 180 jours), `Doublons`
+   (groupes de fichiers identiques), `Comparaison` (delta avec un export
+   JSON précédent).
+4. Clic droit sur une cellule ou une ligne : ouvrir dans l'Explorateur,
+   envoyer à la corbeille (jamais de suppression directe).
+5. `Exporter` écrit un JSON du scan. Les exclusions (`node_modules`, `.git`,
+   `target` par défaut) sont éditables. Le thème sombre, le tri et les
+   exclusions sont persistés dans `%APPDATA%\space-analyzer\settings.json`.
+6. Le bouton `Màj` vérifie la dernière release GitHub.
 
-Les liens symboliques et les points de jonction Windows (reparse points) sont ignorés.
+## Développement
 
-## Compilation
-
-```bash
+```powershell
+cargo test
+cargo clippy --tests -- -D warnings
 cargo build --release
 ```
 
-L'exécutable se trouve dans `target/release/space-analyzer.exe`.
-
-Tests :
-
-```bash
-cargo test
-```
-
-## Stack
-
-- GPUI via `gpui-kit` (interface, thème warm monochrome).
-- `jwalk` pour le parcours du disque.
-- `rfd` pour la sélection de dossier.
-- `winresource` pour embarquer l'icône Windows.
-
-## Structure
-
-- `src/main.rs` : scan, construction de l'arbre, treemap et interface.
-- `build.rs` : ressource Windows (icône, métadonnées).
-- `assets/icon.ico` : icône de l'application.
-
-## Release
-
-Les versions sont publiées sur GitHub : exécutable Windows autonome, sans installation. Historique des versions : `CHANGELOG.md`.
+Le binaire `target/release/space-analyzer.exe` est autonome. Les releases
+GitHub (`vX.Y.Z`) sont construites par `.github/workflows/release.yml` après
+la validation `fmt` / `clippy` / `test`.

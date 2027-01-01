@@ -16,9 +16,9 @@ use gpui_kit::component::{ActiveTheme as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::{
-    div, px, relative, size, AppContext as _, Bounds, Context, Entity, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, Render, SharedString, Styled as _, Task, TaskExt as _,
-    Window, WindowBounds, WindowOptions,
+    div, px, relative, size, AppContext as _, Bounds, Context, Entity, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString, Styled as _, Task,
+    TaskExt as _, Window, WindowBounds, WindowOptions,
 };
 use gpui_kit::{FontWeight, TitlebarOptions};
 
@@ -83,27 +83,12 @@ fn is_reparse_point(_path: &Path) -> bool {
     false
 }
 
-fn open_in_explorer(path: &Path, is_dir: bool) {
-    #[cfg(windows)]
-    {
-        let mut cmd = std::process::Command::new("explorer");
-        if is_dir {
-            cmd.arg(path);
-        } else {
-            cmd.arg(format!("/select,\"{}\"", path.display()));
-        }
-        let _ = cmd.spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open")
-            .arg(if is_dir {
-                path
-            } else {
-                path.parent().unwrap_or(path)
-            })
-            .spawn();
-    }
+// Dossiers jamais scannés : bruit massif, rarement utile.
+const EXCLUDED_DIRS: [&str; 3] = ["node_modules", ".git", "target"];
+
+fn is_excluded(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| EXCLUDED_DIRS.contains(&n.to_str().unwrap_or("")))
 }
 
 // ---------- Scan ----------
@@ -165,13 +150,12 @@ fn build_tree(
         .follow_links(false)
         .sort(false)
         .process_read_dir(|_depth, _path, _state, entries| {
-            for entry in entries.iter_mut() {
-                if let Ok(e) = entry {
-                    if e.file_type().is_symlink()
-                        || (e.file_type().is_dir() && is_reparse_point(&e.path()))
-                    {
-                        e.read_children = None;
-                    }
+            for e in entries.iter_mut().flatten() {
+                if e.file_type().is_symlink()
+                    || (e.file_type().is_dir()
+                        && (is_excluded(&e.path()) || is_reparse_point(&e.path())))
+                {
+                    e.read_children = None;
                 }
             }
         });
@@ -186,7 +170,7 @@ fn build_tree(
             return Err("__cancelled__".into());
         }
         let Ok(entry) = entry else { continue };
-        if entry.depth() == 0 || entry.file_type().is_symlink() {
+        if entry.depth() == 0 || entry.file_type().is_symlink() || is_excluded(&entry.path()) {
             continue;
         }
         let path = entry.path();
@@ -278,7 +262,7 @@ struct Cell {
 
 fn layout_treemap(unit: NRect, mut items: Vec<(usize, u64)>, out: &mut Vec<Cell>) {
     items.retain(|&(_, s)| s > 0);
-    items.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    items.sort_unstable_by_key(|item| std::cmp::Reverse(item.1));
     if items.is_empty() || unit.w <= 0.0 || unit.h <= 0.0 {
         return;
     }
@@ -352,10 +336,83 @@ fn layout_treemap(unit: NRect, mut items: Vec<(usize, u64)>, out: &mut Vec<Cell>
     }
 }
 
+// ---------- Export JSON ----------
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_json_node(tree: &Tree, id: usize, out: &mut String) {
+    let n = &tree.nodes[id];
+    out.push_str(&format!(
+        "{{\"name\":\"{}\",\"path\":\"{}\",\"size\":{},\"is_dir\":{},\"children\":[",
+        json_escape(&n.name),
+        json_escape(&n.path.display().to_string()),
+        n.size,
+        n.is_dir
+    ));
+    for (i, &child) in n.children.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_node(tree, child, out);
+    }
+    out.push(']');
+    out.push('}');
+}
+
+fn export_json(tree: &Tree) -> String {
+    let mut out = String::from("{\"root\":");
+    write_json_node(tree, 0, &mut out);
+    out.push('}');
+    out
+}
+
 // ---------- Vue ----------
+
+#[derive(Clone, Copy, PartialEq)]
+enum SortMode {
+    SizeDesc,
+    NameAsc,
+    SizeAsc,
+}
+
+impl SortMode {
+    fn next(self) -> Self {
+        match self {
+            Self::SizeDesc => Self::NameAsc,
+            Self::NameAsc => Self::SizeAsc,
+            Self::SizeAsc => Self::SizeDesc,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::SizeDesc => "Tri : taille décroissante",
+            Self::NameAsc => "Tri : nom A-Z",
+            Self::SizeAsc => "Tri : taille croissante",
+        }
+    }
+}
 
 struct App {
     target: Entity<InputState>,
+    filter: Entity<InputState>,
+    sort_mode: SortMode,
+    dark: bool,
+    history: Vec<PathBuf>,
+    pending_delete: Option<PathBuf>,
     rx: Option<Receiver<ScanMsg>>,
     cancel: Option<Arc<AtomicBool>>,
     scanning: bool,
@@ -381,6 +438,7 @@ impl App {
                         .to_string(),
                 )
         });
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer par nom..."));
         let subscription =
             cx.subscribe_in(&target, window, |this, _state, event, _, cx| match event {
                 InputEvent::Change => {
@@ -405,6 +463,11 @@ impl App {
         });
         Self {
             target,
+            filter,
+            sort_mode: SortMode::SizeDesc,
+            dark: false,
+            history: Vec::new(),
+            pending_delete: None,
             rx: None,
             cancel: None,
             scanning: false,
@@ -472,6 +535,10 @@ impl App {
             cx.notify();
             return;
         }
+        self.history.retain(|h| h != &path);
+        self.history.insert(0, path.clone());
+        self.history.truncate(5);
+        self.pending_delete = None;
         let (rx, cancel) = start_scan(path);
         self.rx = Some(rx);
         self.cancel = Some(cancel);
@@ -547,6 +614,44 @@ impl App {
                     el.child(format!("{:.1} s", t0.elapsed().as_secs_f32()))
                 })
             })
+            .when(self.tree.is_some(), |el| {
+                el.child(
+                    Button::new("export")
+                        .label("Exporter")
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            let Some(tree) = &this.tree else { return };
+                            let json = export_json(tree);
+                            if let Some(dest) = rfd::FileDialog::new()
+                                .set_file_name("scan.json")
+                                .save_file()
+                            {
+                                match std::fs::write(&dest, json) {
+                                    Ok(()) => {
+                                        this.status =
+                                            format!("Exporté : {}", dest.display()).into();
+                                    }
+                                    Err(e) => {
+                                        this.status = format!("Export impossible : {e}").into();
+                                    }
+                                }
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .child(
+                Button::new("theme")
+                    .label(if self.dark {
+                        "Thème clair"
+                    } else {
+                        "Thème sombre"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dark = !this.dark;
+                        apply_theme(cx, this.dark);
+                        cx.notify();
+                    })),
+            )
             .when(!self.status.is_empty(), |el| {
                 el.child(
                     div()
@@ -554,6 +659,38 @@ impl App {
                         .child(self.status.clone()),
                 )
             })
+    }
+
+    fn render_history(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.history.is_empty() {
+            return None;
+        }
+        let mut row = h_flex()
+            .gap_2()
+            .items_center()
+            .px_4()
+            .py_2()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().muted_foreground)
+            .child("Récents :");
+        for (idx, h) in self.history.clone().into_iter().enumerate() {
+            let label = h
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| h.display().to_string());
+            row = row.child(Button::new(("history", idx)).ghost().label(label).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    let value = h.display().to_string();
+                    this.target.update(cx, |state, input_cx| {
+                        state.set_value(value, window, input_cx);
+                    });
+                    cx.notify();
+                }),
+            ));
+        }
+        Some(row)
     }
 
     fn render_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -581,8 +718,20 @@ impl App {
         if self.view_root >= tree.nodes.len() {
             return v_flex().w(px(360.)).flex_shrink_0();
         }
-        let mut rows: Vec<usize> = tree.nodes[self.view_root].children.clone();
-        rows.sort_unstable_by(|&a, &b| tree.nodes[b].size.cmp(&tree.nodes[a].size));
+        let query = self.filter.read(cx).value().to_lowercase();
+        let mut rows: Vec<usize> = tree.nodes[self.view_root]
+            .children
+            .iter()
+            .copied()
+            .filter(|&id| query.is_empty() || tree.nodes[id].name.to_lowercase().contains(&query))
+            .collect();
+        match self.sort_mode {
+            SortMode::SizeDesc => {
+                rows.sort_unstable_by_key(|&id| std::cmp::Reverse(tree.nodes[id].size))
+            }
+            SortMode::SizeAsc => rows.sort_unstable_by_key(|&id| tree.nodes[id].size),
+            SortMode::NameAsc => rows.sort_unstable_by_key(|&id| tree.nodes[id].name.clone()),
+        }
         let total = tree.nodes[self.view_root].size.max(1);
         let list = v_flex()
             .w(px(360.))
@@ -598,8 +747,18 @@ impl App {
                 div()
                     .font_weight(FontWeight::BOLD)
                     .text_sm()
-                    .child("Contenu (taille décroissante)"),
-            );
+                    .child("Contenu"),
+            )
+            .child(
+                Button::new("sort")
+                    .ghost()
+                    .label(self.sort_mode.label())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sort_mode = this.sort_mode.next();
+                        cx.notify();
+                    })),
+            )
+            .child(Input::new(&self.filter));
         let mut body = v_flex().gap_1().min_h_0();
         for id in rows {
             let n = &tree.nodes[id];
@@ -693,7 +852,6 @@ impl App {
             let is_dir = node.is_dir && !node.children.is_empty();
             let id = cell.node;
             let path = node.path.clone();
-            let node_is_dir = node.is_dir;
             map = map.child(
                 div()
                     .id(("cell", id))
@@ -718,8 +876,33 @@ impl App {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |_this, _event: &MouseDownEvent, _window, _cx| {
-                            open_in_explorer(&path, node_is_dir);
+                        cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
+                            if this.pending_delete.as_ref() == Some(&path) {
+                                match trash::delete(&path) {
+                                    Ok(()) => {
+                                        this.status =
+                                            format!("Envoyé à la corbeille : {}", path.display())
+                                                .into();
+                                    }
+                                    Err(e) => {
+                                        this.status =
+                                            format!("Suppression impossible : {e}").into();
+                                    }
+                                }
+                                this.pending_delete = None;
+                                cx.notify();
+                            } else {
+                                this.pending_delete = Some(path.clone());
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                this.status = format!(
+                                    "Supprimer {name} ? Clic droit à nouveau pour confirmer."
+                                )
+                                .into();
+                                cx.notify();
+                            }
                         }),
                     )
                     .when(show_label, |el| {
@@ -749,7 +932,18 @@ impl Render for App {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if event.keystroke.key == "escape" {
+                    if let Some(tree) = &this.tree {
+                        if let Some(parent) = tree.nodes[this.view_root].parent {
+                            this.view_root = parent;
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
             .child(self.render_toolbar(cx))
+            .when_some(self.render_history(cx), |el, row| el.child(row))
             .child(
                 h_flex()
                     .items_stretch()
@@ -765,6 +959,32 @@ fn c(hex: u32) -> gpui_kit::Hsla {
     gpui_kit::rgb(hex).into()
 }
 
+fn apply_theme(cx: &mut gpui_kit::App, dark: bool) {
+    Theme::update(cx, |theme| {
+        if dark {
+            theme.colors.background = c(0x1a1a1a);
+            theme.colors.foreground = c(0xe8e6e3);
+            theme.colors.muted = c(0x242424);
+            theme.colors.group_box = c(0x222222);
+            theme.colors.muted_foreground = c(0x9a9a98);
+            theme.colors.border = c(0x333333);
+            theme.colors.primary = c(0xe8e6e3);
+            theme.colors.primary_hover = c(0xcccccc);
+            theme.colors.primary_foreground = c(0x111111);
+        } else {
+            theme.colors.background = c(0xf7f6f3);
+            theme.colors.foreground = c(0x2f3437);
+            theme.colors.muted = c(0xf9f9f8);
+            theme.colors.group_box = c(0xffffff);
+            theme.colors.muted_foreground = c(0x787774);
+            theme.colors.border = c(0xeaeaea);
+            theme.colors.primary = c(0x111111);
+            theme.colors.primary_hover = c(0x333333);
+            theme.colors.primary_foreground = c(0xffffff);
+        }
+    });
+}
+
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -772,17 +992,7 @@ fn main() {
             gpui_kit::init(cx);
             // Thème warm monochrome (minimalist) : fond bone, texte charbon,
             // hairlines, CTA noir. Passé par les tokens, pas de hex en vue.
-            Theme::update(cx, |theme| {
-                theme.colors.background = c(0xf7f6f3);
-                theme.colors.foreground = c(0x2f3437);
-                theme.colors.muted = c(0xf9f9f8);
-                theme.colors.group_box = c(0xffffff);
-                theme.colors.muted_foreground = c(0x787774);
-                theme.colors.border = c(0xeaeaea);
-                theme.colors.primary = c(0x111111);
-                theme.colors.primary_hover = c(0x333333);
-                theme.colors.primary_foreground = c(0xffffff);
-            });
+            apply_theme(cx, false);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -831,6 +1041,82 @@ mod tests {
         assert_eq!(cells.len(), 3);
         let area: f32 = cells.iter().map(|c| c.rect.w * c.rect.h).sum();
         assert!((area - 1.0).abs() < 1e-6, "area = {area}");
+    }
+
+    #[test]
+    fn treemap_single_child_fills_unit() {
+        let mut cells = Vec::new();
+        layout_treemap(
+            NRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            vec![(7, 42)],
+            &mut cells,
+        );
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].node, 7);
+        assert!((cells[0].rect.w - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn treemap_equal_sizes_cover_unit() {
+        let mut cells = Vec::new();
+        layout_treemap(
+            NRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            vec![(1, 10), (2, 10), (3, 10), (4, 10)],
+            &mut cells,
+        );
+        assert_eq!(cells.len(), 4);
+        let area: f32 = cells.iter().map(|c| c.rect.w * c.rect.h).sum();
+        assert!((area - 1.0).abs() < 1e-6, "area = {area}");
+    }
+
+    #[test]
+    fn build_tree_skips_excluded_dirs() {
+        let dir = std::env::temp_dir().join(format!("space-test-excl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("node_modules").join("big.bin"), vec![0u8; 999]).unwrap();
+        std::fs::write(dir.join("keep.bin"), vec![0u8; 10]).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let tree = build_tree(&dir, Arc::new(AtomicBool::new(false)), tx).unwrap();
+        assert_eq!(tree.nodes[0].size, 10);
+        assert!(tree.nodes.iter().all(|n| !is_excluded(&n.path)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_tree_cancelled_returns_error() {
+        let dir = std::env::temp_dir().join(format!("space-test-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (tx, _rx) = mpsc::channel();
+        assert!(build_tree(&dir, cancel, tx).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_export_escapes_and_nests() {
+        let dir = std::env::temp_dir().join(format!("space-test-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a b.bin"), vec![0u8; 5]).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let tree = build_tree(&dir, Arc::new(AtomicBool::new(false)), tx).unwrap();
+        let json = export_json(&tree);
+        assert!(json.contains("\"name\":\"a b.bin\""), "{json}");
+        assert!(json.contains("\"children\":["));
+        assert_eq!(json_escape("a\"b\\c"), "a\\\"b\\\\c");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

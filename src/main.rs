@@ -96,11 +96,13 @@ fn is_excluded(path: &Path, excluded: &[String]) -> bool {
 fn open_in_explorer(path: &Path, is_dir: bool) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("explorer");
         if is_dir {
             cmd.arg(path);
         } else {
-            cmd.arg(format!("/select,\"{}\"", path.display()));
+            // raw_arg : explorer ne comprend pas l'echappement MSVCRT \" des guillemets.
+            cmd.raw_arg(format!("/select,\"{}\"", path.display()));
         }
         let _ = cmd.spawn();
     }
@@ -432,7 +434,10 @@ fn parse_export(text: &str) -> Option<ScanExport> {
 }
 
 fn collect_export_sizes(node: &NodeExport, map: &mut std::collections::HashMap<String, u64>) {
-    map.insert(node.path.clone(), node.size);
+    // Fichiers seulement : les dossiers sont des agregats, leurs deltas pollueraient la comparaison.
+    if !node.is_dir {
+        map.insert(node.path.clone(), node.size);
+    }
     for child in &node.children {
         collect_export_sizes(child, map);
     }
@@ -440,7 +445,9 @@ fn collect_export_sizes(node: &NodeExport, map: &mut std::collections::HashMap<S
 
 fn collect_tree_sizes(tree: &Tree, map: &mut std::collections::HashMap<String, u64>) {
     for n in &tree.nodes {
-        map.insert(n.path.display().to_string(), n.size);
+        if !n.is_dir {
+            map.insert(n.path.display().to_string(), n.size);
+        }
     }
 }
 
@@ -558,8 +565,9 @@ fn find_duplicates(tree: &Tree) -> Vec<DupGroup> {
                 by_hash.entry(h).or_default().push(p);
             }
         }
-        for group in by_hash.into_values() {
+        for mut group in by_hash.into_values() {
             if group.len() > 1 {
+                group.sort(); // Garder le premier chemin trie : deterministe entre scans.
                 out.push(DupGroup { size, paths: group });
             }
         }
@@ -578,20 +586,31 @@ fn parse_version(tag: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
+fn parse_latest_tag(text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Latest {
+        tag_name: String,
+    }
+    serde_json::from_str::<Latest>(text)
+        .ok()
+        .map(|l| l.tag_name)
+}
+
 fn check_latest_version() -> Option<String> {
-    let out = std::process::Command::new("curl")
-        .args([
-            "-s",
-            "--max-time",
-            "10",
-            "https://api.github.com/repos/FewFred/Space/releases/latest",
-        ])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let start = text.find("\"tag_name\":\"")? + 13;
-    let end = text[start..].find('"')? + start;
-    Some(text[start..end].to_string())
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-s",
+        "--max-time",
+        "10",
+        "https://api.github.com/repos/FewFred/Space/releases/latest",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    parse_latest_tag(&String::from_utf8_lossy(&out.stdout))
 }
 
 // ---------- Historique persistant ----------
@@ -607,35 +626,13 @@ fn history_path() -> PathBuf {
 }
 
 fn load_history() -> Vec<PathBuf> {
-    let Ok(content) = std::fs::read_to_string(history_path()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_str = false;
-    let mut chars = content.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if !in_str => {
-                in_str = true;
-                cur.clear();
-            }
-            '"' if in_str => {
-                in_str = false;
-                out.push(PathBuf::from(std::mem::take(&mut cur)));
-            }
-            '\\' if in_str => match chars.next() {
-                Some('n') => cur.push('\n'),
-                Some('r') => cur.push('\r'),
-                Some('t') => cur.push('\t'),
-                Some(other) => cur.push(other),
-                None => {}
-            },
-            _ if in_str => cur.push(ch),
-            _ => {}
-        }
-    }
-    out
+    std::fs::read_to_string(history_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
 }
 
 fn save_history(history: &[PathBuf]) {
@@ -653,7 +650,8 @@ fn save_history(history: &[PathBuf]) {
 struct Settings {
     dark: bool,
     sort: String,
-    exclusions: Vec<String>,
+    // None = jamais défini (défaut historique). Some(vec![]) = liste volontairement vide.
+    exclusions: Option<Vec<String>>,
 }
 
 fn settings_path() -> PathBuf {
@@ -684,6 +682,18 @@ fn save_settings(s: &Settings) {
 }
 
 // ---------- Vue ----------
+
+enum DialogKind {
+    Folder,
+    Save,
+    Open,
+}
+
+enum DialogMsg {
+    Folder(Option<PathBuf>),
+    Save(Option<PathBuf>),
+    Open(Option<PathBuf>),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum ListMode {
@@ -741,6 +751,8 @@ struct App {
     selected: Option<usize>,
     history: Vec<PathBuf>,
     rx: Option<Receiver<ScanMsg>>,
+    dialog_rx: Option<Receiver<DialogMsg>>,
+    pending_target: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
     scanning: bool,
     progress_files: u64,
@@ -771,10 +783,9 @@ impl App {
             "asc" => SortMode::SizeAsc,
             _ => SortMode::SizeDesc,
         };
-        let exclusions_default = if settings.exclusions.is_empty() {
-            "node_modules,.git,target".to_string()
-        } else {
-            settings.exclusions.join(",")
+        let exclusions_default = match settings.exclusions {
+            Some(list) => list.join(","),
+            None => "node_modules,.git,target".to_string(),
         };
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer par nom..."));
         let exclusions = cx.new(|cx| {
@@ -799,7 +810,10 @@ impl App {
                 .await;
             let changed = this
                 .update(cx, |this, _cx| this.poll_scan())
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || this
+                    .update(cx, |this, cx| this.poll_dialog(cx))
+                    .unwrap_or(false);
             if changed {
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
@@ -818,6 +832,8 @@ impl App {
             selected: None,
             history: load_history(),
             rx: None,
+            dialog_rx: None,
+            pending_target: None,
             cancel: None,
             scanning: false,
             progress_files: 0,
@@ -852,8 +868,96 @@ impl App {
                 SortMode::NameAsc => "name".into(),
                 SortMode::SizeAsc => "asc".into(),
             },
-            exclusions,
+            exclusions: Some(exclusions),
         });
+    }
+
+    fn pick_dialog(&mut self, kind: DialogKind) {
+        if self.dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.dialog_rx = Some(rx);
+        std::thread::spawn(move || {
+            let msg = match kind {
+                DialogKind::Folder => DialogMsg::Folder(rfd::FileDialog::new().pick_folder()),
+                DialogKind::Save => DialogMsg::Save(
+                    rfd::FileDialog::new()
+                        .set_file_name("scan.json")
+                        .save_file(),
+                ),
+                DialogKind::Open => DialogMsg::Open(rfd::FileDialog::new().pick_file()),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn poll_dialog(&mut self, _cx: &mut Context<Self>) -> bool {
+        let Some(rx) = self.dialog_rx.take() else {
+            return false;
+        };
+        let Ok(msg) = rx.try_recv() else {
+            self.dialog_rx = Some(rx);
+            return false;
+        };
+        match msg {
+            DialogMsg::Folder(Some(p)) => {
+                // Appliqué dans Render (set_value exige &mut Window).
+                self.pending_target = Some(p.display().to_string());
+            }
+            DialogMsg::Save(Some(dest)) => {
+                if let Some(tree) = &self.tree {
+                    match std::fs::write(&dest, export_json(tree)) {
+                        Ok(()) => {
+                            self.status = format!("Exporté : {}", dest.display()).into();
+                        }
+                        Err(e) => {
+                            self.status = format!("Export impossible : {e}").into();
+                        }
+                    }
+                }
+            }
+            DialogMsg::Open(Some(file)) => {
+                self.load_compare(&file);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn load_compare(&mut self, file: &Path) {
+        let Some(tree) = &self.tree else { return };
+        let Ok(text) = std::fs::read_to_string(file) else {
+            self.status = "Lecture impossible.".into();
+            return;
+        };
+        let Some(old) = parse_export(&text) else {
+            self.status = "Fichier de scan invalide.".into();
+            return;
+        };
+        let mut old_sizes = std::collections::HashMap::new();
+        collect_export_sizes(&old.root, &mut old_sizes);
+        let mut new_sizes = std::collections::HashMap::new();
+        collect_tree_sizes(tree, &mut new_sizes);
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for (path, size) in &new_sizes {
+            match old_sizes.get(path) {
+                Some(prev) if *prev != *size => {
+                    rows.push((path.clone(), *size as i64 - *prev as i64));
+                }
+                None => rows.push((path.clone(), *size as i64)),
+                _ => {}
+            }
+        }
+        for (path, size) in &old_sizes {
+            if !new_sizes.contains_key(path) {
+                rows.push((path.clone(), -(*size as i64)));
+            }
+        }
+        rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.1.abs()));
+        rows.truncate(100);
+        self.compare = rows;
+        self.status = "Comparaison chargée.".into();
     }
 
     fn poll_scan(&mut self) -> bool {
@@ -910,6 +1014,14 @@ impl App {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            return;
+        }
+        if let Some(c) = &self.cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.pending_dup_delete = false;
+        self.persist_settings(cx);
         let path_str = self.target.read(cx).value().to_string();
         let path = PathBuf::from(path_str.trim());
         if !path.is_dir() {
@@ -971,14 +1083,8 @@ impl App {
             .child(
                 Button::new("browse")
                     .label("Parcourir…")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            let value = p.display().to_string();
-                            this.target.update(cx, |state, input_cx| {
-                                state.set_value(value, window, input_cx);
-                            });
-                            cx.notify();
-                        }
+                    .on_click(cx.listener(|this, _, _, _cx| {
+                        this.pick_dialog(DialogKind::Folder);
                     })),
             )
             .child(
@@ -1009,24 +1115,8 @@ impl App {
                 el.child(
                     Button::new("export")
                         .label("Exporter")
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            let Some(tree) = &this.tree else { return };
-                            let json = export_json(tree);
-                            if let Some(dest) = rfd::FileDialog::new()
-                                .set_file_name("scan.json")
-                                .save_file()
-                            {
-                                match std::fs::write(&dest, json) {
-                                    Ok(()) => {
-                                        this.status =
-                                            format!("Exporté : {}", dest.display()).into();
-                                    }
-                                    Err(e) => {
-                                        this.status = format!("Export impossible : {e}").into();
-                                    }
-                                }
-                                cx.notify();
-                            }
+                        .on_click(cx.listener(|this, _, _, _cx| {
+                            this.pick_dialog(DialogKind::Save);
                         })),
                 )
             })
@@ -1262,7 +1352,7 @@ impl App {
         if self.view_root >= tree.nodes.len() {
             return v_flex().w(px(360.)).flex_shrink_0();
         }
-        let total = tree.nodes[0].size.max(1);
+        let total = tree.nodes[self.view_root].size.max(1);
         let mut header = v_flex().gap_1();
         let mut idx = 0usize;
         for modes in [
@@ -1335,42 +1425,8 @@ impl App {
             list = list.child(
                 Button::new("compare-pick")
                     .label("Charger un scan JSON")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(file) = rfd::FileDialog::new().pick_file() {
-                            if let Ok(text) = std::fs::read_to_string(&file) {
-                                if let (Some(old), Some(tree)) = (parse_export(&text), &this.tree) {
-                                    let mut old_sizes = std::collections::HashMap::new();
-                                    collect_export_sizes(&old.root, &mut old_sizes);
-                                    let mut new_sizes = std::collections::HashMap::new();
-                                    collect_tree_sizes(tree, &mut new_sizes);
-                                    let mut rows: Vec<(String, i64)> = Vec::new();
-                                    for (path, size) in &new_sizes {
-                                        match old_sizes.get(path) {
-                                            Some(prev) if *prev != *size => {
-                                                rows.push((
-                                                    path.clone(),
-                                                    *size as i64 - *prev as i64,
-                                                ));
-                                            }
-                                            None => rows.push((path.clone(), *size as i64)),
-                                            _ => {}
-                                        }
-                                    }
-                                    for (path, size) in &old_sizes {
-                                        if !new_sizes.contains_key(path) {
-                                            rows.push((path.clone(), -(*size as i64)));
-                                        }
-                                    }
-                                    rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.1.abs()));
-                                    rows.truncate(100);
-                                    this.compare = rows;
-                                    this.status = "Comparaison chargée.".into();
-                                } else {
-                                    this.status = "Fichier de scan invalide.".into();
-                                }
-                            }
-                        }
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, _, _cx| {
+                        this.pick_dialog(DialogKind::Open);
                     })),
             );
         }
@@ -1400,14 +1456,19 @@ impl App {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.pending_dup_delete {
-                                    for group in &this.duplicates {
-                                        for path in group.paths.iter().skip(1) {
-                                            let _ = trash::delete(path);
-                                        }
-                                    }
+                                    let victims: Vec<&Path> = this
+                                        .duplicates
+                                        .iter()
+                                        .flat_map(|g| g.paths.iter().skip(1).map(|p| p.as_path()))
+                                        .collect();
+                                    let failed =
+                                        trash::delete_all(victims).err().map(|e| e.to_string());
                                     this.duplicates.clear();
                                     this.pending_dup_delete = false;
-                                    this.status = "Doublons envoyés à la corbeille.".into();
+                                    this.status = match failed {
+                                        Some(e) => format!("Corbeille partielle : {e}").into(),
+                                        None => "Doublons envoyés à la corbeille.".into(),
+                                    };
                                 } else {
                                     this.pending_dup_delete = true;
                                 }
@@ -1439,7 +1500,10 @@ impl App {
                 }
                 for (path, delta) in &self.compare {
                     let sign = if *delta > 0 { "+" } else { "" };
-                    body = body.child(div().child(format!("{path}  ({sign}{} o)", delta)));
+                    body = body.child(div().child(format!(
+                        "{path}  ({sign}{})",
+                        format_size(delta.unsigned_abs())
+                    )));
                 }
             }
             _ => {
@@ -1594,14 +1658,22 @@ impl App {
 }
 
 impl Render for App {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(value) = self.pending_target.take() {
+            self.target.update(cx, |state, input_cx| {
+                state.set_value(value, window, input_cx);
+            });
+        }
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 if event.keystroke.key == "escape" {
-                    if let Some(tree) = &this.tree {
+                    if this.context_menu.is_some() {
+                        this.context_menu = None;
+                        cx.notify();
+                    } else if let Some(tree) = &this.tree {
                         if let Some(parent) = tree.nodes[this.view_root].parent {
                             this.set_view_root(parent);
                             cx.notify();
@@ -1610,14 +1682,24 @@ impl Render for App {
                 } else if event.keystroke.key == "arrowdown" || event.keystroke.key == "arrowup" {
                     let rows = this.visible_rows(cx);
                     if !rows.is_empty() {
-                        let cur = this
+                        let next = match this
                             .selected
                             .and_then(|id| rows.iter().position(|&r| r == id))
-                            .unwrap_or(0);
-                        let next = if event.keystroke.key == "arrowdown" {
-                            (cur + 1).min(rows.len() - 1)
-                        } else {
-                            cur.saturating_sub(1)
+                        {
+                            Some(cur) => {
+                                if event.keystroke.key == "arrowdown" {
+                                    (cur + 1).min(rows.len() - 1)
+                                } else {
+                                    cur.saturating_sub(1)
+                                }
+                            }
+                            None => {
+                                if event.keystroke.key == "arrowdown" {
+                                    0
+                                } else {
+                                    rows.len() - 1
+                                }
+                            }
                         };
                         this.selected = Some(rows[next]);
                         cx.notify();
@@ -1688,11 +1770,19 @@ fn apply_theme(cx: &mut gpui_kit::App, dark: bool) {
             theme.colors.primary_foreground = c(0x111111);
         } else {
             theme.mode = ThemeMode::Light;
+            theme.colors.accent = c(0xeaeaea);
+            theme.colors.accent_foreground = c(0x2f3437);
+            theme.colors.secondary = c(0xf1efec);
+            theme.colors.secondary_foreground = c(0x2f3437);
             theme.colors.background = c(0xf7f6f3);
             theme.colors.foreground = c(0x2f3437);
             theme.colors.muted = c(0xf9f9f8);
             theme.colors.group_box = c(0xffffff);
             theme.colors.muted_foreground = c(0x787774);
+            theme.colors.button = c(0xffffff);
+            theme.colors.button_foreground = c(0x2f3437);
+            theme.colors.button_hover = c(0xf1efec);
+            theme.colors.button_active = c(0xe9e6e1);
             theme.colors.border = c(0xeaeaea);
             theme.colors.primary = c(0x111111);
             theme.colors.primary_hover = c(0x333333);
@@ -1896,6 +1986,15 @@ mod tests {
         assert_eq!(tree.nodes[top[0]].name, "big.mp4");
         assert!(empty_dirs(&tree).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_latest_tag_keeps_v_prefix() {
+        assert_eq!(
+            parse_latest_tag(r#"{"tag_name":"v0.4.0","other":1}"#),
+            Some("v0.4.0".to_string())
+        );
+        assert_eq!(parse_latest_tag("not json"), None);
     }
 
     #[test]

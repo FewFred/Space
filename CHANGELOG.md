@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Correctif : les boîtes de dialogue (Parcourir, Exporter, Comparaison) tournent sur un thread dédié, plus de blocage du thread UI.
+- Correctif : lien de mise à jour (off-by-one sur le tag Git), `raw_arg` pour `explorer /select`.
+- Correctif : thème clair complet après bascule depuis le sombre, exclusions persistées à chaque scan (liste vide autorisée), scans concurrents bloqués.
+- Doublons : ordre déterministe, `trash::delete_all`, erreurs remontées. Comparaison limitée aux fichiers avec tailles formatées.
+- Build : LTO thin, opt-level 2 sur les dépendances, debug allégé, job de vérification séparé du job de release.
+
 ## 0.3.0
 
 - Top 50 fichiers, doublons (hash FNV-1a, corbeille en masse), dossiers vides, fichiers de plus de 180 jours.

@@ -44,4 +44,4 @@ cargo test
 
 ## Release
 
-La version 0.1 est publiée sur GitHub : exécutable Windows autonome, sans installation.
+Les versions sont publiées sur GitHub : exécutable Windows autonome, sans installation. Historique des versions : `CHANGELOG.md`.

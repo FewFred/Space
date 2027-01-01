@@ -12,7 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::component::{ActiveTheme as _, Theme};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::{
@@ -380,6 +380,63 @@ fn export_json(tree: &Tree) -> String {
     out
 }
 
+// ---------- Historique persistant ----------
+
+fn history_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata)
+            .join("space-analyzer")
+            .join("history.json")
+    } else {
+        PathBuf::from("history.json")
+    }
+}
+
+fn load_history() -> Vec<PathBuf> {
+    let Ok(content) = std::fs::read_to_string(history_path()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut chars = content.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if !in_str => {
+                in_str = true;
+                cur.clear();
+            }
+            '"' if in_str => {
+                in_str = false;
+                out.push(PathBuf::from(std::mem::take(&mut cur)));
+            }
+            '\\' if in_str => match chars.next() {
+                Some('n') => cur.push('\n'),
+                Some('r') => cur.push('\r'),
+                Some('t') => cur.push('\t'),
+                Some(other) => cur.push(other),
+                None => {}
+            },
+            _ if in_str => cur.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn save_history(history: &[PathBuf]) {
+    let path = history_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = history
+        .iter()
+        .map(|p| format!("\"{}\"", json_escape(&p.display().to_string())))
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = std::fs::write(path, format!("[{body}]"));
+}
+
 // ---------- Vue ----------
 
 #[derive(Clone, Copy, PartialEq)]
@@ -466,7 +523,7 @@ impl App {
             filter,
             sort_mode: SortMode::SizeDesc,
             dark: false,
-            history: Vec::new(),
+            history: load_history(),
             pending_delete: None,
             rx: None,
             cancel: None,
@@ -480,6 +537,11 @@ impl App {
             _poll: poll,
             _subscriptions: vec![subscription],
         }
+    }
+
+    fn set_view_root(&mut self, id: usize) {
+        self.pending_delete = None;
+        self.view_root = id;
     }
 
     fn poll_scan(&mut self) -> bool {
@@ -502,6 +564,7 @@ impl App {
                 ScanMsg::Done(Ok(tree)) => {
                     self.tree = Some(tree);
                     self.view_root = 0;
+                    self.pending_delete = None;
                     self.scanning = false;
                     self.rx = None;
                     self.cancel = None;
@@ -538,6 +601,7 @@ impl App {
         self.history.retain(|h| h != &path);
         self.history.insert(0, path.clone());
         self.history.truncate(5);
+        save_history(&self.history);
         self.pending_delete = None;
         let (rx, cancel) = start_scan(path);
         self.rx = Some(rx);
@@ -778,7 +842,7 @@ impl App {
                     .label(label)
                     .when(is_dir, |b| {
                         b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.view_root = id;
+                            this.set_view_root(id);
                             cx.notify();
                         }))
                     }),
@@ -813,7 +877,7 @@ impl App {
                         .ghost()
                         .label(name)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.view_root = id;
+                            this.set_view_root(id);
                             cx.notify();
                         })),
                 )
@@ -869,7 +933,7 @@ impl App {
                         MouseButton::Left,
                         cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
                             if is_dir {
-                                this.view_root = id;
+                                this.set_view_root(id);
                                 cx.notify();
                             }
                         }),
@@ -936,7 +1000,7 @@ impl Render for App {
                 if event.keystroke.key == "escape" {
                     if let Some(tree) = &this.tree {
                         if let Some(parent) = tree.nodes[this.view_root].parent {
-                            this.view_root = parent;
+                            this.set_view_root(parent);
                             cx.notify();
                         }
                     }
@@ -962,16 +1026,26 @@ fn c(hex: u32) -> gpui_kit::Hsla {
 fn apply_theme(cx: &mut gpui_kit::App, dark: bool) {
     Theme::update(cx, |theme| {
         if dark {
+            theme.mode = ThemeMode::Dark;
+            theme.colors.accent = c(0x333333);
+            theme.colors.accent_foreground = c(0xe8e6e3);
+            theme.colors.secondary = c(0x2a2a2a);
+            theme.colors.secondary_foreground = c(0xe8e6e3);
             theme.colors.background = c(0x1a1a1a);
             theme.colors.foreground = c(0xe8e6e3);
             theme.colors.muted = c(0x242424);
             theme.colors.group_box = c(0x222222);
-            theme.colors.muted_foreground = c(0x9a9a98);
+            theme.colors.muted_foreground = c(0xb0b0ae);
+            theme.colors.button = c(0x2a2a2a);
+            theme.colors.button_foreground = c(0xe8e6e3);
+            theme.colors.button_hover = c(0x3a3a3a);
+            theme.colors.button_active = c(0x3a3a3a);
             theme.colors.border = c(0x333333);
             theme.colors.primary = c(0xe8e6e3);
             theme.colors.primary_hover = c(0xcccccc);
             theme.colors.primary_foreground = c(0x111111);
         } else {
+            theme.mode = ThemeMode::Light;
             theme.colors.background = c(0xf7f6f3);
             theme.colors.foreground = c(0x2f3437);
             theme.colors.muted = c(0xf9f9f8);

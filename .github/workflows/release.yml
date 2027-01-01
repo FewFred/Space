@@ -15,6 +15,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --tests -- -D warnings
+      - run: cargo test
       - name: Build release
         run: cargo build --release
       - name: Publish GitHub release
@@ -22,7 +27,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --title "$GITHUB_REF_NAME" \
-            --notes "Analyseur d'espace disque (Windows, exécutable autonome)." \
-            target/release/space-analyzer.exe
+          asset="space-analyzer-${GITHUB_REF_NAME#v}-windows-x64.exe"
+          cp target/release/space-analyzer.exe "$asset"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --notes "Analyseur d'espace disque (Windows, exécutable autonome). Voir CHANGELOG.md." \
+              "$asset"
+          fi
